@@ -7,6 +7,7 @@ const { ExactEvmScheme } = require("@x402/evm/exact/server");
 
 const { RingBuffer } = require("./buffer");
 const { OpenseaStream, buildStreamUrl } = require("./stream");
+const { OpenseaRest } = require("./rest");
 
 const NETWORK = "eip155:8453"; // Base mainnet
 // Base mainnet USDC (6 decimals) - the asset the exact scheme resolves for
@@ -15,6 +16,10 @@ const USDC_ASSET = "0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913";
 const DEFAULT_PAY_TO = "0x9b8a27e03ceba490953cda8ab1291c0e13baf72f";
 const DEFAULT_FACILITATOR_URL = "https://raen-facilitator.fly.dev/facilitator";
 const DEFAULT_PRICE_USD = "0.002";
+const DEFAULT_COLLECTION_PRICE_USD = "0.005";
+const DEFAULT_NFT_PRICE_USD = "0.005";
+const DEFAULT_REST_EVENTS_PRICE_USD = "0.002";
+const DEFAULT_SEARCH_PRICE_USD = "0.002";
 const DEFAULT_PUBLIC_BASE_URL = "https://opensea-stream-x402.fly.dev";
 const SERVICE_NAME = "opensea-stream-x402";
 
@@ -34,6 +39,188 @@ function parseLimit(value, fallback = 100, max = 500) {
   return Math.min(n, max);
 }
 
+function collectStrings(value) {
+  if (value === undefined) return [];
+  const list = Array.isArray(value) ? value : [value];
+  return list.map(String).filter(Boolean);
+}
+
+function toOpenApiPath(path) {
+  return path.replace(/:([a-zA-Z_][a-zA-Z0-9_]*)/g, "{$1}");
+}
+
+/**
+ * Single source of truth for the public route catalog: used by /,
+ * /llms.txt, /openapi.json and /.well-known/agent-card.json.
+ */
+function buildRouteCatalog(prices) {
+  const pathParam = (name) => ({ name, in: "path", required: true, schema: { type: "string" } });
+  const queryString = (name, description, extra = {}) => ({
+    name,
+    in: "query",
+    required: false,
+    description,
+    schema: { type: "string", ...extra },
+  });
+  const queryInt = (name, description, def, max) => ({
+    name,
+    in: "query",
+    required: false,
+    description,
+    schema: { type: "integer", default: def, minimum: 1, maximum: max },
+  });
+
+  return [
+    { method: "GET", path: "/health", free: true, summary: "Stream status" },
+    { method: "GET", path: "/", free: true, summary: "JSON service index" },
+    { method: "GET", path: "/llms.txt", free: true, summary: "Plain-text route list" },
+    { method: "GET", path: "/openapi.json", free: true, summary: "OpenAPI 3.1 description" },
+    {
+      method: "GET",
+      path: "/.well-known/agent-card.json",
+      free: true,
+      summary: "Agent discovery card",
+    },
+    {
+      method: "GET",
+      path: "/api/events",
+      price: prices.stream,
+      summary: "Buffered OpenSea Stream v2 events",
+      params: [
+        queryString("collection", "Collection slug filter"),
+        queryString("event", "Event type filter (e.g. item_sold)"),
+        queryString("since", "Opaque seq checkpoint"),
+        queryInt("limit", "Max events", 100, 500),
+      ],
+    },
+    {
+      method: "GET",
+      path: "/api/collections",
+      price: prices.stream,
+      summary: "Per-collection counts of buffered stream events",
+    },
+    {
+      method: "GET",
+      path: "/api/collection/:slug",
+      price: prices.collection,
+      summary: "OpenSea collection metadata composed with its stats",
+      params: [pathParam("slug")],
+    },
+    {
+      method: "GET",
+      path: "/api/nft/:chain/:address/:identifier",
+      price: prices.nft,
+      summary: "A single NFT by chain, contract address and token id",
+      params: [pathParam("chain"), pathParam("address"), pathParam("identifier")],
+    },
+    {
+      method: "GET",
+      path: "/api/events/collection/:slug",
+      price: prices.restEvents,
+      summary: "OpenSea REST events for one collection",
+      params: [
+        pathParam("slug"),
+        {
+          name: "event_type",
+          in: "query",
+          required: false,
+          description: "Event type filter (repeatable)",
+          schema: { type: "array", items: { type: "string" } },
+          style: "form",
+          explode: true,
+        },
+        queryInt("limit", "Max events", 20, 50),
+      ],
+    },
+    {
+      method: "GET",
+      path: "/api/search",
+      price: prices.search,
+      summary: "Search collections, NFTs and tokens",
+      params: [
+        { ...queryString("q", "Search query"), required: true },
+        queryInt("limit", "Max results", 20, 50),
+      ],
+    },
+  ];
+}
+
+function buildOpenApi({ catalog, config }) {
+  const paths = {};
+  for (const route of catalog) {
+    const entry = {
+      summary: route.summary,
+      operationId: `${route.method.toLowerCase()}${route.path.replace(/[^a-zA-Z0-9]+/g, "_")}`,
+      parameters: route.params || [],
+      responses: {
+        200: { description: "Success", content: { "application/json": { schema: { type: "object" } } } },
+      },
+    };
+    if (!route.free) {
+      entry.responses[402] = {
+        description: "Payment Required (x402)",
+        headers: {
+          "PAYMENT-REQUIRED": { description: "Base64 JSON payment challenge", schema: { type: "string" } },
+        },
+        content: { "application/json": { schema: { type: "object" } } },
+      };
+      entry["x-payment"] = {
+        protocol: "x402",
+        scheme: "exact",
+        network: config.network,
+        asset: USDC_ASSET,
+        payTo: config.payTo,
+        price: route.price,
+        facilitator: config.facilitatorUrl,
+      };
+    }
+    paths[toOpenApiPath(route.path)] = paths[toOpenApiPath(route.path)] || {};
+    paths[toOpenApiPath(route.path)][route.method.toLowerCase()] = entry;
+  }
+  return {
+    openapi: "3.1.0",
+    info: {
+      title: SERVICE_NAME,
+      version: "1.0.0",
+      description:
+        "OpenSea Stream v2 events buffered in memory plus OpenSea REST v2 data, served over x402 on Base.",
+    },
+    servers: [{ url: config.publicBaseUrl }],
+    paths,
+  };
+}
+
+function buildAgentCard({ catalog, config }) {
+  return {
+    name: SERVICE_NAME,
+    description:
+      "OpenSea Stream v2 event buffer and OpenSea REST v2 data (collections, NFTs, events, search) served over x402.",
+    url: config.publicBaseUrl,
+    version: "1.0.0",
+    capabilities: [
+      "stream-events",
+      "collection-metadata",
+      "collection-stats",
+      "nft-lookup",
+      "collection-events",
+      "search",
+    ],
+    payment: {
+      protocol: "x402",
+      scheme: "exact",
+      network: config.network,
+      asset: USDC_ASSET,
+      payTo: config.payTo,
+      facilitator: config.facilitatorUrl,
+    },
+    freeRoutes: catalog.filter((r) => r.free).map((r) => ({ method: r.method, path: r.path })),
+    paidRoutes: catalog
+      .filter((r) => !r.free)
+      .map((r) => ({ method: r.method, path: r.path, price: r.price, summary: r.summary })),
+    docs: `${config.publicBaseUrl}/llms.txt`,
+  };
+}
+
 /**
  * Build an Express app. All collaborators are injectable for tests:
  *   { stream, buffer, facilitatorClient, payTo, priceUsd, facilitatorUrl,
@@ -42,6 +229,20 @@ function parseLimit(value, fallback = 100, max = 500) {
 function createApp(options = {}) {
   const payTo = options.payTo || process.env.PAY_TO || DEFAULT_PAY_TO;
   const priceUsd = normalizePrice(options.priceUsd || process.env.PRICE_USD || DEFAULT_PRICE_USD);
+  const collectionPrice = normalizePrice(
+    options.collectionPriceUsd || process.env.PRICE_COLLECTION_USD || DEFAULT_COLLECTION_PRICE_USD,
+  );
+  const nftPrice = normalizePrice(
+    options.nftPriceUsd || process.env.PRICE_NFT_USD || DEFAULT_NFT_PRICE_USD,
+  );
+  const restEventsPrice = normalizePrice(
+    options.restEventsPriceUsd ||
+      process.env.PRICE_REST_EVENTS_USD ||
+      DEFAULT_REST_EVENTS_PRICE_USD,
+  );
+  const searchPrice = normalizePrice(
+    options.searchPriceUsd || process.env.PRICE_SEARCH_USD || DEFAULT_SEARCH_PRICE_USD,
+  );
   const facilitatorUrl =
     options.facilitatorUrl || process.env.FACILITATOR_URL || DEFAULT_FACILITATOR_URL;
   const publicBaseUrl = (
@@ -50,6 +251,13 @@ function createApp(options = {}) {
     DEFAULT_PUBLIC_BASE_URL
   ).replace(/\/+$/, "");
   const network = options.network || NETWORK;
+  const catalog = buildRouteCatalog({
+    stream: priceUsd,
+    collection: collectionPrice,
+    nft: nftPrice,
+    restEvents: restEventsPrice,
+    search: searchPrice,
+  });
 
   const buffer = options.buffer || new RingBuffer();
   const stream =
@@ -59,6 +267,7 @@ function createApp(options = {}) {
       events: process.env.OPENSEA_EVENTS,
       apiKey: process.env.OPENSEA_API_KEY,
     });
+  const rest = options.rest || new OpenseaRest({ apiKey: process.env.OPENSEA_API_KEY });
 
   // The stream feeds the buffer exactly once per event.
   stream.on("event", (event) => {
@@ -123,33 +332,57 @@ function createApp(options = {}) {
   app.get("/", (_req, res) => {
     res.json({
       service: SERVICE_NAME,
-      description: "OpenSea Stream API v2 events buffered and served over x402.",
+      description:
+        "OpenSea Stream API v2 events buffered in memory plus OpenSea REST v2 data, served over x402.",
       network,
       asset: USDC_ASSET,
       payTo,
       price: `${priceUsd} USDC`,
-      free: ["GET /", "GET /health", "GET /llms.txt"],
+      free: ["GET /", "GET /health", "GET /llms.txt", "GET /openapi.json", "GET /.well-known/agent-card.json"],
       paid: ["GET /api/events", "GET /api/collections"],
+      paid_rest: [
+        "GET /api/collection/:slug",
+        "GET /api/nft/:chain/:address/:identifier",
+        "GET /api/events/collection/:slug",
+        "GET /api/search",
+      ],
       docs: `${publicBaseUrl}/llms.txt`,
     });
   });
 
+  app.get("/openapi.json", (_req, res) => {
+    res.json(
+      buildOpenApi({
+        catalog,
+        config: { network, payTo, facilitatorUrl, publicBaseUrl },
+      }),
+    );
+  });
+
+  app.get("/.well-known/agent-card.json", (_req, res) => {
+    res.json(
+      buildAgentCard({
+        catalog,
+        config: { network, payTo, facilitatorUrl, publicBaseUrl },
+      }),
+    );
+  });
+
   app.get("/llms.txt", (_req, res) => {
+    const free = catalog.filter((r) => r.free);
+    const paid = catalog.filter((r) => !r.free);
     res.type("text/plain").send(
       [
         `# ${SERVICE_NAME}`,
         "",
-        "OpenSea Stream API v2 events, buffered in memory and served over x402.",
+        "OpenSea Stream API v2 events, buffered in memory, plus OpenSea REST API v2 data, served over x402.",
         "Payment: USDC on Base (eip155:8453), x402 exact scheme.",
         "",
         "## Free",
-        "GET /health - stream status {connected, events, last_seq, gaps}",
-        "GET / - JSON service index",
-        "GET /llms.txt - this file",
+        ...free.map((r) => `${r.method} ${r.path} - ${r.summary}`),
         "",
         "## Paid",
-        `GET /api/events?collection=&event=&since=&limit= - ${priceUsd} USDC (limit default 100, max 500)`,
-        `GET /api/collections - ${priceUsd} USDC - per-collection event counts`,
+        ...paid.map((r) => `${r.method} ${r.path} - ${r.price} USDC - ${r.summary}`),
         "",
         "## Payment flow",
         "1. Send the request without payment -> receive a 402 challenge.",
@@ -218,6 +451,25 @@ function createApp(options = {}) {
     mimeType: "application/json",
   };
 
+  // REST-backed routes are parameterized, so the resource URL is taken from
+  // the actual request instead of a fixed template.
+  const restRoute = (price, description) => ({
+    accepts: { scheme: "exact", price, network, payTo },
+    serviceName: SERVICE_NAME,
+    description,
+    mimeType: "application/json",
+  });
+  const collectionRoute = restRoute(
+    collectionPrice,
+    "OpenSea collection metadata composed with collection stats.",
+  );
+  const nftRoute = restRoute(nftPrice, "A single NFT by chain, contract address and token id.");
+  const restEventsRoute = restRoute(
+    restEventsPrice,
+    "OpenSea REST events for one collection. Filter by event_type (repeatable), limit <= 50.",
+  );
+  const searchRoute = restRoute(searchPrice, "Search OpenSea collections, NFTs and tokens.");
+
   // When the middleware is not allowed to sync the facilitator itself, make
   // sure the resource server is initialized before a paid route is evaluated.
   if (!syncFacilitatorOnStart) {
@@ -234,6 +486,10 @@ function createApp(options = {}) {
       {
         "GET /api/events": eventsRoute,
         "GET /api/collections": collectionsRoute,
+        "GET /api/collection/:slug": collectionRoute,
+        "GET /api/nft/:chain/:address/:identifier": nftRoute,
+        "GET /api/events/collection/:slug": restEventsRoute,
+        "GET /api/search": searchRoute,
       },
       x402Server,
       undefined,
@@ -269,7 +525,82 @@ function createApp(options = {}) {
     });
   });
 
-  return { app, stream, buffer, x402Server, ensureFacilitator, config: { payTo, priceUsd, network, facilitatorUrl, publicBaseUrl } };
+  // ---- REST-backed paid routes -------------------------------------------
+  // Upstream failures are surfaced with the upstream status (5xx -> 502);
+  // these handlers never answer 500 because of an OpenSea error.
+  const sendRestError = (res, result) => {
+    const status = result.status >= 500 ? 502 : result.status || 502;
+    const error = result.error || (result.codes || []).join("; ") || "upstream error";
+    res.status(status).json({ ok: false, status, error });
+  };
+  const sendRestOk = (res, data, cached) => {
+    res.json({ ok: true, source: "opensea", data, cached: Boolean(cached) });
+  };
+
+  app.get("/api/collection/:slug", async (req, res) => {
+    const slug = encodeURIComponent(req.params.slug);
+    const [collection, stats] = await Promise.all([
+      rest.get(`/collections/${slug}`),
+      rest.get(`/collections/${slug}/stats`),
+    ]);
+    if (!collection.ok) return sendRestError(res, collection);
+    if (!stats.ok) return sendRestError(res, stats);
+    sendRestOk(
+      res,
+      { collection: collection.data, stats: stats.data },
+      collection.cached && stats.cached,
+    );
+  });
+
+  app.get("/api/nft/:chain/:address/:identifier", async (req, res) => {
+    const { chain, address, identifier } = req.params;
+    const result = await rest.get(
+      `/chain/${encodeURIComponent(chain)}/contract/${encodeURIComponent(address)}/nfts/${encodeURIComponent(identifier)}`,
+    );
+    if (!result.ok) return sendRestError(res, result);
+    sendRestOk(res, result.data, result.cached);
+  });
+
+  app.get("/api/events/collection/:slug", async (req, res) => {
+    const slug = encodeURIComponent(req.params.slug);
+    const eventType = collectStrings(req.query.event_type);
+    const limit = parseLimit(req.query.limit, 20, 50);
+    const result = await rest.get(`/events/collection/${slug}`, {
+      event_type: eventType,
+      limit,
+    });
+    if (!result.ok) return sendRestError(res, result);
+    sendRestOk(res, result.data, result.cached);
+  });
+
+  app.get("/api/search", async (req, res) => {
+    const q = firstString(req.query.q);
+    if (!q) return res.status(400).json({ ok: false, status: 400, error: "q is required" });
+    const limit = parseLimit(req.query.limit, 20, 50);
+    const result = await rest.get("/search", { query: q, limit });
+    if (!result.ok) return sendRestError(res, result);
+    sendRestOk(res, result.data, result.cached);
+  });
+
+  return {
+    app,
+    stream,
+    buffer,
+    rest,
+    x402Server,
+    ensureFacilitator,
+    config: {
+      payTo,
+      priceUsd,
+      collectionPrice,
+      nftPrice,
+      restEventsPrice,
+      searchPrice,
+      network,
+      facilitatorUrl,
+      publicBaseUrl,
+    },
+  };
 }
 
 const defaultInstance = createApp();
@@ -282,6 +613,7 @@ module.exports.stream = defaultInstance.stream;
 module.exports.buffer = defaultInstance.buffer;
 module.exports.RingBuffer = RingBuffer;
 module.exports.OpenseaStream = OpenseaStream;
+module.exports.OpenseaRest = OpenseaRest;
 module.exports.buildStreamUrl = buildStreamUrl;
 module.exports.parseLimit = parseLimit;
 module.exports.constants = {
@@ -290,6 +622,10 @@ module.exports.constants = {
   DEFAULT_PAY_TO,
   DEFAULT_FACILITATOR_URL,
   DEFAULT_PRICE_USD,
+  DEFAULT_COLLECTION_PRICE_USD,
+  DEFAULT_NFT_PRICE_USD,
+  DEFAULT_REST_EVENTS_PRICE_USD,
+  DEFAULT_SEARCH_PRICE_USD,
   DEFAULT_PUBLIC_BASE_URL,
   SERVICE_NAME,
 };

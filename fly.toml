@@ -7,8 +7,8 @@ primary_region = "iad"
 [env]
   PORT = "3000"
   PUBLIC_BASE_URL = "https://opensea-data-x402.fly.dev"
-  BUFFER_MAX = "30000"
-  COLLECTION_MAX = "1500"
+  BUFFER_MAX = "12000"
+  COLLECTION_MAX = "600"
   OPENSEA_EVENTS = "item_sold,item_listed"
 
 [http_service]
