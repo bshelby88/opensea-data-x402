@@ -4,6 +4,7 @@ const express = require("express");
 const { paymentMiddleware } = require("@x402/express");
 const { x402ResourceServer, HTTPFacilitatorClient } = require("@x402/core/server");
 const { ExactEvmScheme } = require("@x402/evm/exact/server");
+const { declareDiscoveryExtension } = require("@x402/extensions/bazaar");
 
 const { RingBuffer } = require("./buffer");
 const { OpenseaStream, buildStreamUrl } = require("./stream");
@@ -507,6 +508,13 @@ function createApp(options = {}) {
     description:
       "Buffered OpenSea Stream v2 events. Filter by collection, event type and since (an opaque seq checkpoint).",
     mimeType: "application/json",
+    extensions: {
+      ...declareDiscoveryExtension({
+        method: "GET",
+        input: { collection: "pudgypenguins", event: "sale", limit: "10" },
+        output: { example: { ok: true, count: 1, events: [], live_seq: 12345 } },
+      }),
+    },
   };
   const collectionsRoute = {
     accepts: { scheme: "exact", price: priceUsd, network, payTo },
@@ -514,26 +522,43 @@ function createApp(options = {}) {
     serviceName: SERVICE_NAME,
     description: "Per-collection counts of buffered OpenSea Stream v2 events.",
     mimeType: "application/json",
+    extensions: {
+      ...declareDiscoveryExtension({
+        method: "GET",
+        output: { example: { ok: true, total: 1, collections: [{ collection: "pudgypenguins", count: 1 }], live_seq: 12345 } },
+      }),
+    },
   };
 
   // REST-backed routes are parameterized, so the resource URL is taken from
   // the actual request instead of a fixed template.
-  const restRoute = (price, description) => ({
+  const restRoute = (price, description, inputExample = {}) => ({
     accepts: { scheme: "exact", price, network, payTo },
     serviceName: SERVICE_NAME,
     description,
     mimeType: "application/json",
+    extensions: {
+      ...declareDiscoveryExtension({ method: "GET", input: inputExample }),
+    },
   });
   const collectionRoute = restRoute(
     collectionPrice,
     "OpenSea collection metadata composed with collection stats.",
+    { slug: "pudgypenguins" },
   );
-  const nftRoute = restRoute(nftPrice, "A single NFT by chain, contract address and token id.");
+  const nftRoute = restRoute(nftPrice, "A single NFT by chain, contract address and token id.", {
+    chain: "base",
+    address: "0xdd7f74d00c6b7351cc1fd98e7150cf88987c880d",
+    identifier: "1",
+  });
   const restEventsRoute = restRoute(
     restEventsPrice,
     "OpenSea REST events for one collection. Filter by event_type (repeatable), limit <= 50.",
+    { slug: "pudgypenguins", event_type: "sale", limit: "10" },
   );
-  const searchRoute = restRoute(searchPrice, "Search OpenSea collections, NFTs and tokens.");
+  const searchRoute = restRoute(searchPrice, "Search OpenSea collections, NFTs and tokens.", {
+    query: "pudgy",
+  });
 
   // When the middleware is not allowed to sync the facilitator itself, make
   // sure the resource server is initialized before a paid route is evaluated.
