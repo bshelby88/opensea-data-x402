@@ -1,0 +1,18 @@
+{
+  "name": "opensea-stream-x402",
+  "version": "1.0.0",
+  "description": "OpenSea Stream API v2 -> ring buffer -> paid x402 endpoints",
+  "main": "index.js",
+  "scripts": {
+    "start": "node index.js",
+    "test": "node --test test/*.test.js"
+  },
+  "license": "ISC",
+  "dependencies": {
+    "@x402/core": "2.23.0",
+    "@x402/evm": "2.23.0",
+    "@x402/express": "2.23.0",
+    "express": "^5.2.1",
+    "ws": "^8.18.3"
+  }
+}
