@@ -160,7 +160,9 @@ class OpenseaStream extends EventEmitter {
     ws.on("message", (data) => this._handleMessage(data));
     ws.on("error", (err) => {
       this.lastError = err;
-      this.emit("error", err);
+      // Never crash the process: EventEmitter throws on an unhandled 'error'.
+      if (this.listenerCount("error") > 0) this.emit("error", err);
+      else console.error("[stream] ws error:", err && err.message ? err.message : err);
     });
     ws.on("close", (code, reason) => {
       this.connected = false;

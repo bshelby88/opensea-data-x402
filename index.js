@@ -71,6 +71,15 @@ function createApp(options = {}) {
     });
   });
 
+  stream.on("error", (err) => {
+    console.error("[stream] error:", err && err.message ? err.message : err);
+  });
+  stream.on("open", () => console.log("[stream] connected"));
+  stream.on("close", ({ code, reason }) => console.log("[stream] closed", code, reason));
+  stream.on("reconnect", (info) =>
+    console.log("[stream] reconnect in", info.delay_ms, "ms (attempt", info.attempt + ")"),
+  );
+
   const facilitatorClient =
     options.facilitatorClient || new HTTPFacilitatorClient({ url: facilitatorUrl });
   const x402Server = new x402ResourceServer(facilitatorClient);
