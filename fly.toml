@@ -12,7 +12,7 @@ primary_region = 'dfw'
 [env]
   PORT = '8080'
   RPC_URL = 'https://mainnet.base.org'
-  TREASURY = '0x7861db4efc14a1ed5dd8c96c528a3796560f1393'
+  TREASURY = '0x9B8a27e03CEbA490953cDa8AB1291c0E13bAf72f'
 
 [http_service]
   internal_port = 8080
